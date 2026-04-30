@@ -5,6 +5,9 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/nodemutex server
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_DAC_OVERRIDE
+NoNewPrivileges=no
 RuntimeDirectory=nodemutex
 RuntimeDirectoryMode=0755
 ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5; do [ -S /run/nodemutex/nodemutex.sock ] && break; sleep 0.1; done; chmod 0777 /run/nodemutex/nodemutex.sock'

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -7,26 +9,479 @@ mod transport;
 
 use transport::{Listener as ServerListener, Stream as ServerStream};
 
+const DEFAULT_RESOURCE: &str = "default";
+const DEFAULT_SLOT_ENV: &str = "NODEMUTEX_SLOT";
+const MAX_NAME_LEN: usize = 256;
+
 // ── Server ──────────────────────────────────────────────────────────────────
 
-struct Client {
+#[derive(Clone, Debug)]
+enum Hold {
+    Exclusive,
+    Slot(String),
+}
+
+struct Holder {
     id: u64,
     label: String,
+    hold: Hold,
+    freq_locks: Vec<AppliedFreqLock>,
+    command_locks: Vec<CommandPerfLock>,
+}
+
+enum WaitKind {
+    Exclusive,
+    /// Ordered candidate list; the first free one wins.
+    Slot(Vec<String>),
+}
+
+struct Waiter {
+    id: u64,
+    label: String,
+    kind: WaitKind,
+    freq_requests: Vec<FreqRequest>,
+    gpu_freq_requests: Vec<GpuFreqRequest>,
     stream: ServerStream,
+}
+
+#[derive(Clone, Debug)]
+struct FreqRequest {
+    bdf: String,
+    tile: u32,
+    gt: u32,
+    min_mhz: u32,
+    max_mhz: u32,
+}
+
+#[derive(Clone, Debug)]
+struct GpuFreqRequest {
+    tile: u32,
+    gt: u32,
+    min_mhz: u32,
+    max_mhz: u32,
+}
+
+#[derive(Clone, Debug)]
+struct AppliedFreqLock {
+    request: FreqRequest,
+    old_min_mhz: u32,
+    old_max_mhz: u32,
+}
+
+#[derive(Clone, Debug)]
+enum CommandPerfLock {
+    Nvidia { device: String },
+    Amd { device: String },
+}
+
+struct Resource {
+    holders: Vec<Holder>,
+    waiters: Vec<Waiter>,
+}
+
+impl Resource {
+    fn new() -> Self {
+        Self {
+            holders: Vec::new(),
+            waiters: Vec::new(),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.holders.is_empty() && self.waiters.is_empty()
+    }
+
+    /// Return what could be granted to this waiter against the current holders,
+    /// or None if it must keep waiting.
+    fn try_match(&self, kind: &WaitKind) -> Option<Hold> {
+        if self.holders.iter().any(|h| matches!(h.hold, Hold::Exclusive)) {
+            return None;
+        }
+        match kind {
+            WaitKind::Exclusive => {
+                if self.holders.is_empty() {
+                    Some(Hold::Exclusive)
+                } else {
+                    None
+                }
+            }
+            WaitKind::Slot(candidates) => {
+                let held: HashSet<&str> = self
+                    .holders
+                    .iter()
+                    .filter_map(|h| match &h.hold {
+                        Hold::Slot(s) => Some(s.as_str()),
+                        Hold::Exclusive => None,
+                    })
+                    .collect();
+                candidates
+                    .iter()
+                    .find(|c| !held.contains(c.as_str()))
+                    .map(|s| Hold::Slot(s.clone()))
+            }
+        }
+    }
+
+    /// Walk the FIFO waiter list and grant any that can run now. A blocked
+    /// waiter does not stop the scan, so a "slot 0 only" waiter cannot
+    /// permanently park a "slot 1" waiter behind it.
+    fn try_advance(&mut self, name: &str) {
+        let mut i = 0;
+        while i < self.waiters.len() {
+            let Some(hold) = self.try_match(&self.waiters[i].kind) else {
+                i += 1;
+                continue;
+            };
+            let waiter = self.waiters.remove(i);
+            let (freq_locks, command_locks) = match build_and_apply_perf_locks(
+                &waiter.freq_requests,
+                &waiter.gpu_freq_requests,
+                &hold,
+            ) {
+                Ok(locks) => locks,
+                Err(e) => {
+                    let mut stream = waiter.stream;
+                    let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
+                    let _ = stream.flush();
+                    eprintln!(
+                        "nodemutex[{name}]: failed to apply frequency lock for {}: {e}",
+                        waiter.label
+                    );
+                    continue;
+                }
+            };
+            let response = match &hold {
+                Hold::Exclusive => "GRANT\n".to_string(),
+                Hold::Slot(s) => format!("GRANT {s}\n"),
+            };
+            let mut stream = waiter.stream;
+            let ok = stream
+                .write_all(response.as_bytes())
+                .and_then(|_| stream.flush())
+                .is_ok();
+            if !ok {
+                eprintln!(
+                    "nodemutex[{name}]: {} disconnected while queued",
+                    waiter.label
+                );
+                continue;
+            }
+            eprintln!(
+                "nodemutex[{name}]: granted to {} ({})",
+                waiter.label,
+                describe_hold(&hold)
+            );
+            // `stream` (the waiter's write half) is dropped here; the
+            // connection stays alive via the per-client reader thread that
+            // owns its own clone, so EOF still fires on disconnect.
+            drop(stream);
+            self.holders.push(Holder {
+                id: waiter.id,
+                label: waiter.label,
+                hold,
+                freq_locks,
+                command_locks,
+            });
+        }
+    }
+}
+
+fn describe_hold(h: &Hold) -> String {
+    match h {
+        Hold::Exclusive => "exclusive".into(),
+        Hold::Slot(s) => format!("slot {s}"),
+    }
+}
+
+fn describe_kind(k: &WaitKind) -> String {
+    match k {
+        WaitKind::Exclusive => "exclusive".into(),
+        WaitKind::Slot(c) => format!("slots: {}", c.join(", ")),
+    }
+}
+
+fn valid_bdf(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 12 {
+        return false;
+    }
+    for (i, c) in b.iter().enumerate() {
+        match i {
+            4 | 7 => {
+                if *c != b':' {
+                    return false;
+                }
+            }
+            10 => {
+                if *c != b'.' {
+                    return false;
+                }
+            }
+            11 => {
+                if !(*c >= b'0' && *c <= b'7') {
+                    return false;
+                }
+            }
+            _ => {
+                if !c.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn valid_freq_mhz(mhz: u32) -> bool {
+    (100..=5000).contains(&mhz) && mhz % 50 == 0
+}
+
+fn freq_path(req: &FreqRequest, name: &str) -> String {
+    format!(
+        "/sys/bus/pci/devices/{}/tile{}/gt{}/freq0/{name}",
+        req.bdf, req.tile, req.gt
+    )
+}
+
+fn read_freq(req: &FreqRequest, name: &str) -> io::Result<u32> {
+    let raw = fs::read_to_string(freq_path(req, name))?;
+    raw.trim().parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid sysfs frequency value for {name}: {raw:?}"),
+        )
+    })
+}
+
+fn write_freq(req: &FreqRequest, name: &str, mhz: u32) -> io::Result<()> {
+    fs::write(freq_path(req, name), format!("{mhz}\n"))
+}
+
+fn bdf_for_level_zero_slot(slot: &str) -> io::Result<String> {
+    let Some(id) = slot.strip_prefix("level_zero:") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--max-performance requires a level_zero:N slot, got {slot}"),
+        ));
+    };
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid level_zero slot: {slot}"),
+        ));
+    }
+    let output = Command::new("xpu-smi")
+        .args(["discovery", "-d", id])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "xpu-smi discovery -d {id} failed"
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        if line.contains("PCI BDF Address:") {
+            for token in line.split(|c: char| !c.is_ascii_hexdigit() && c != ':' && c != '.') {
+                if valid_bdf(token) {
+                    return Ok(token.to_string());
+                }
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("could not find PCI BDF for {slot}"),
+    ))
+}
+
+fn gpu_freq_requests_to_sysfs(
+    requests: &[GpuFreqRequest],
+    hold: &Hold,
+) -> io::Result<Vec<FreqRequest>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot = match hold {
+        Hold::Slot(slot) => slot.as_str(),
+        Hold::Exclusive => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--max-performance requires a granted GPU slot",
+            ));
+        }
+    };
+    if !slot.starts_with("level_zero:") {
+        return Ok(Vec::new());
+    }
+    let bdf = bdf_for_level_zero_slot(slot)?;
+    let mut out = Vec::with_capacity(requests.len());
+    for r in requests {
+        let mut req = FreqRequest {
+            bdf: bdf.clone(),
+            tile: r.tile,
+            gt: r.gt,
+            min_mhz: r.min_mhz,
+            max_mhz: r.max_mhz,
+        };
+        if req.min_mhz == 0 && req.max_mhz == 0 {
+            req.max_mhz = read_freq(&req, "rp0_freq")?;
+            req.min_mhz = req.max_mhz;
+        }
+        out.push(req);
+    }
+    Ok(out)
+}
+
+fn slot_device_id<'a>(slot: &'a str, prefix: &str) -> Option<&'a str> {
+    let id = slot.strip_prefix(prefix)?;
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then_some(id)
+}
+
+fn run_perf_command(program: &str, args: &[&str]) -> io::Result<()> {
+    let output = Command::new(program).args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(format!(
+        "{program} {} failed: {}",
+        args.join(" "),
+        stderr.trim()
+    )))
+}
+
+fn query_nvidia_max_graphics_clock(device: &str) -> io::Result<String> {
+    let output = Command::new("nvidia-smi")
+        .args([
+            "-i",
+            device,
+            "--query-gpu=clocks.max.graphics",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("nvidia-smi max clock query failed"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = stdout
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .ok_or_else(|| io::Error::other("nvidia-smi returned no max graphics clock"))?;
+    Ok(value.to_string())
+}
+
+fn apply_command_perf_locks(
+    gpu_requests: &[GpuFreqRequest],
+    hold: &Hold,
+) -> io::Result<Vec<CommandPerfLock>> {
+    if gpu_requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot = match hold {
+        Hold::Slot(slot) => slot.as_str(),
+        Hold::Exclusive => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--max-performance requires a granted GPU slot",
+            ));
+        }
+    };
+    if slot.starts_with("level_zero:") {
+        return Ok(Vec::new());
+    }
+    if let Some(device) = slot_device_id(slot, "cuda:").or_else(|| slot_device_id(slot, "nvidia:")) {
+        let max_clock = query_nvidia_max_graphics_clock(device)?;
+        run_perf_command("nvidia-smi", &["-i", device, "-pm", "1"])?;
+        run_perf_command("nvidia-smi", &["-i", device, "-lgc", &format!("{max_clock},{max_clock}")])?;
+        return Ok(vec![CommandPerfLock::Nvidia {
+            device: device.to_string(),
+        }]);
+    }
+    if let Some(device) = slot_device_id(slot, "rocm:")
+        .or_else(|| slot_device_id(slot, "hip:"))
+        .or_else(|| slot_device_id(slot, "amd:"))
+    {
+        run_perf_command("rocm-smi", &["-d", device, "--setperflevel", "high"])?;
+        return Ok(vec![CommandPerfLock::Amd {
+            device: device.to_string(),
+        }]);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("--max-performance does not know GPU slot format {slot}"),
+    ))
+}
+
+fn restore_command_perf_locks(locks: &[CommandPerfLock]) {
+    for lock in locks.iter().rev() {
+        match lock {
+            CommandPerfLock::Nvidia { device } => {
+                let _ = run_perf_command("nvidia-smi", &["-i", device, "-rgc"]);
+            }
+            CommandPerfLock::Amd { device } => {
+                let _ = run_perf_command("rocm-smi", &["-d", device, "--setperflevel", "auto"]);
+            }
+        }
+    }
+}
+
+fn build_and_apply_perf_locks(
+    freq_requests: &[FreqRequest],
+    gpu_freq_requests: &[GpuFreqRequest],
+    hold: &Hold,
+) -> io::Result<(Vec<AppliedFreqLock>, Vec<CommandPerfLock>)> {
+    let mut requests = freq_requests.to_vec();
+    requests.extend(gpu_freq_requests_to_sysfs(gpu_freq_requests, hold)?);
+    let freq_locks = apply_freq_locks(&requests)?;
+    match apply_command_perf_locks(gpu_freq_requests, hold) {
+        Ok(command_locks) => Ok((freq_locks, command_locks)),
+        Err(e) => {
+            restore_freq_locks(&freq_locks);
+            Err(e)
+        }
+    }
+}
+
+fn apply_freq_locks(requests: &[FreqRequest]) -> io::Result<Vec<AppliedFreqLock>> {
+    let mut applied = Vec::with_capacity(requests.len());
+    for req in requests {
+        let old_min_mhz = read_freq(req, "min_freq")?;
+        let old_max_mhz = read_freq(req, "max_freq")?;
+        let lock = AppliedFreqLock {
+            request: req.clone(),
+            old_min_mhz,
+            old_max_mhz,
+        };
+        if let Err(e) = write_freq(req, "max_freq", req.max_mhz)
+            .and_then(|_| write_freq(req, "min_freq", req.min_mhz))
+        {
+            restore_freq_locks(&applied);
+            return Err(e);
+        }
+        applied.push(lock);
+    }
+    Ok(applied)
+}
+
+fn restore_freq_locks(locks: &[AppliedFreqLock]) {
+    for lock in locks.iter().rev() {
+        let _ = write_freq(&lock.request, "max_freq", lock.old_max_mhz);
+        let _ = write_freq(&lock.request, "min_freq", lock.old_min_mhz);
+    }
 }
 
 struct ServerState {
     next_id: u64,
-    holder: Option<u64>,
-    clients: Vec<Client>,
+    resources: BTreeMap<String, Resource>,
 }
 
 impl ServerState {
     fn new() -> Self {
         Self {
             next_id: 0,
-            holder: None,
-            clients: Vec::new(),
+            resources: BTreeMap::new(),
         }
     }
 
@@ -36,79 +491,77 @@ impl ServerState {
         id
     }
 
-    /// Try to grant to the next waiter if no one holds the lock.
-    fn try_advance(&mut self) {
-        if self.holder.is_some() {
+    fn remove_client(&mut self, resource: &str, id: u64) {
+        let Some(res) = self.resources.get_mut(resource) else {
             return;
+        };
+
+        if let Some(pos) = res.holders.iter().position(|h| h.id == id) {
+            let h = res.holders.remove(pos);
+            restore_command_perf_locks(&h.command_locks);
+            restore_freq_locks(&h.freq_locks);
+            eprintln!(
+                "nodemutex[{resource}]: {} released ({})",
+                h.label,
+                describe_hold(&h.hold)
+            );
+            res.try_advance(resource);
+        } else if let Some(pos) = res.waiters.iter().position(|w| w.id == id) {
+            let w = res.waiters.remove(pos);
+            eprintln!("nodemutex[{resource}]: {} left queue", w.label);
         }
-        // Find the first client that is not the holder (i.e., a waiter).
-        // Clients are kept in insertion order, so first waiter = first in vec
-        // that isn't the holder.
-        loop {
-            let waiter_pos = self.clients.iter().position(|c| Some(c.id) != self.holder);
-            let Some(pos) = waiter_pos else {
-                return;
-            };
-            let client = &mut self.clients[pos];
-            match client
-                .stream
-                .write_all(b"GRANT\n")
-                .and_then(|_| client.stream.flush())
-            {
-                Ok(()) => {
-                    let id = client.id;
-                    eprintln!("nodemutex: granted to {}", client.label);
-                    self.holder = Some(id);
-                    return;
-                }
-                Err(_) => {
-                    // Dead waiter, remove it.
-                    eprintln!(
-                        "nodemutex: {} disconnected while queued",
-                        self.clients[pos].label
-                    );
-                    self.clients.remove(pos);
-                }
-            }
+
+        if res.is_idle() {
+            self.resources.remove(resource);
         }
     }
 
-    fn remove_client(&mut self, id: u64) {
-        let was_holder = self.holder == Some(id);
-        if let Some(pos) = self.clients.iter().position(|c| c.id == id) {
-            let label = self.clients[pos].label.clone();
-            self.clients.remove(pos);
-            if was_holder {
-                eprintln!("nodemutex: {label} released");
-                self.holder = None;
-                self.try_advance();
-            } else {
-                eprintln!("nodemutex: {label} left queue");
-            }
-        }
-    }
-
-    fn status_string(&self) -> String {
+    fn status_string(&self, filter: Option<&str>) -> String {
         let mut out = String::new();
-        if let Some(hid) = self.holder {
-            if let Some(h) = self.clients.iter().find(|c| c.id == hid) {
-                out.push_str(&format!("holder: {}\n", h.label));
+        let entries: Vec<(&String, &Resource)> = match filter {
+            Some(name) => self
+                .resources
+                .get_key_value(name)
+                .map(|(k, v)| vec![(k, v)])
+                .unwrap_or_default(),
+            None => self.resources.iter().collect(),
+        };
+
+        if entries.is_empty() {
+            match filter {
+                Some(name) => out.push_str(&format!("resource '{name}': idle\n")),
+                None => out.push_str("(no active resources)\n"),
             }
-        } else {
-            out.push_str("holder: (none)\n");
+            return out;
         }
-        let waiters: Vec<&str> = self
-            .clients
-            .iter()
-            .filter(|c| Some(c.id) != self.holder)
-            .map(|c| c.label.as_str())
-            .collect();
-        if waiters.is_empty() {
-            out.push_str("queue: (empty)\n");
-        } else {
-            out.push_str(&format!("queue ({}):\n", waiters.len()));
-            for (i, w) in waiters.iter().enumerate() {
-                out.push_str(&format!("  {}. {w}\n", i + 1));
+
+        for (name, res) in entries {
+            out.push_str(&format!("resource: {name}\n"));
+            if res.holders.is_empty() {
+                out.push_str("  holders: (none)\n");
+            } else {
+                out.push_str(&format!("  holders ({}):\n", res.holders.len()));
+                for (i, h) in res.holders.iter().enumerate() {
+                    out.push_str(&format!(
+                        "    {}. {} [{}]\n",
+                        i + 1,
+                        h.label,
+                        describe_hold(&h.hold)
+                    ));
+                }
+            }
+            if res.waiters.is_empty() {
+                out.push_str("  queue: (empty)\n");
+            } else {
+                out.push_str(&format!("  queue ({}):\n", res.waiters.len()));
+                for (i, w) in res.waiters.iter().enumerate() {
+                    out.push_str(&format!(
+                        "    {}. {} [{}]\n",
+                        i + 1,
+                        w.label,
+                        describe_kind(&w.kind)
+                    ));
+                }
             }
         }
         out
@@ -140,6 +593,34 @@ fn run_server() -> io::Result<()> {
     Ok(())
 }
 
+fn validate_name(name: &str, kind: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("{kind} name is empty"));
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(format!("{kind} name longer than {MAX_NAME_LEN} bytes"));
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(format!("{kind} name contains control characters"));
+    }
+    Ok(())
+}
+
+fn validate_env_var(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("env var name is empty".into());
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(format!("env var '{name}' must start with letter or underscore"));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("env var '{name}' contains invalid characters"));
+    }
+    Ok(())
+}
+
 fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -147,107 +628,425 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
     };
     let mut reader = BufReader::new(read_stream);
 
-    // First line is the label.
-    let mut label = String::new();
-    if reader.read_line(&mut label).is_err() {
+    let mut verb_line = String::new();
+    if reader.read_line(&mut verb_line).is_err() {
         return;
     }
-    let label = label.trim().to_string();
+    let verb_line = verb_line.trim_end_matches(['\r', '\n']);
 
-    // Handle status requests inline (no queuing).
-    if label == "__status__" {
-        let s = state.lock().unwrap();
-        let status = s.status_string();
-        drop(s);
-        let _ = (&stream).write_all(status.as_bytes());
-        return;
-    }
-
-    let write_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+    let (verb, rest) = match verb_line.split_once(' ') {
+        Some((v, r)) => (v, Some(r.trim())),
+        None => (verb_line, None),
     };
 
-    let id;
-    {
-        let mut s = state.lock().unwrap();
-        id = s.alloc_id();
-        let mut client = Client {
-            id,
-            label: label.clone(),
-            stream: write_stream,
-        };
-
-        if s.holder.is_none() {
-            match client
-                .stream
-                .write_all(b"GRANT\n")
-                .and_then(|_| client.stream.flush())
-            {
-                Ok(()) => {
-                    eprintln!("nodemutex: granted to {label}");
-                    s.holder = Some(id);
-                    s.clients.push(client);
+    match verb {
+        "STATUS" => {
+            let s = state.lock().unwrap();
+            let status = s.status_string(rest.filter(|r| !r.is_empty()));
+            drop(s);
+            let _ = (&stream).write_all(status.as_bytes());
+        }
+        "LOCK" => {
+            let resource = match rest.filter(|r| !r.is_empty()) {
+                Some(r) => r.to_string(),
+                None => {
+                    let _ = (&stream).write_all(b"ERR LOCK requires resource name\n");
+                    return;
                 }
-                Err(_) => return,
+            };
+            if let Err(msg) = validate_name(&resource, "resource") {
+                let _ = (&stream).write_all(format!("ERR {msg}\n").as_bytes());
+                return;
             }
-        } else {
-            let pos = s.clients.len() - s.holder.map(|_| 1).unwrap_or(0);
-            eprintln!("nodemutex: {label} queued (position {pos})");
-            s.clients.push(client);
+
+            let mut label_line = String::new();
+            if reader.read_line(&mut label_line).is_err() {
+                return;
+            }
+            let label = label_line.trim_end_matches(['\r', '\n']).to_string();
+
+            let mut n_line = String::new();
+            if reader.read_line(&mut n_line).is_err() {
+                return;
+            }
+            let n: usize = match n_line.trim().parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = (&stream).write_all(b"ERR invalid slot count\n");
+                    return;
+                }
+            };
+            let mut slots = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut s = String::new();
+                if reader.read_line(&mut s).is_err() {
+                    return;
+                }
+                let s = s.trim_end_matches(['\r', '\n']).to_string();
+                if let Err(msg) = validate_name(&s, "slot") {
+                    let _ = (&stream).write_all(format!("ERR {msg}\n").as_bytes());
+                    return;
+                }
+                slots.push(s);
+            }
+            let mut freq_n_line = String::new();
+            if reader.read_line(&mut freq_n_line).is_err() {
+                return;
+            }
+            let freq_n: usize = match freq_n_line.trim().parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = (&stream).write_all(b"ERR invalid frequency lock count\n");
+                    return;
+                }
+            };
+            let mut freq_requests = Vec::with_capacity(freq_n);
+            for _ in 0..freq_n {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 5 {
+                    let _ = (&stream).write_all(b"ERR invalid frequency lock request\n");
+                    return;
+                }
+                let tile = match parts[1].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid frequency tile\n");
+                        return;
+                    }
+                };
+                let gt = match parts[2].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid frequency gt\n");
+                        return;
+                    }
+                };
+                let min_mhz = match parts[3].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid frequency min\n");
+                        return;
+                    }
+                };
+                let max_mhz = match parts[4].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid frequency max\n");
+                        return;
+                    }
+                };
+                if !valid_bdf(parts[0])
+                    || tile > 32
+                    || gt > 32
+                    || !valid_freq_mhz(min_mhz)
+                    || !valid_freq_mhz(max_mhz)
+                    || min_mhz > max_mhz
+                {
+                    let _ = (&stream).write_all(b"ERR invalid frequency lock values\n");
+                    return;
+                }
+                freq_requests.push(FreqRequest {
+                    bdf: parts[0].to_string(),
+                    tile,
+                    gt,
+                    min_mhz,
+                    max_mhz,
+                });
+            }
+            let mut gpu_freq_n_line = String::new();
+            if reader.read_line(&mut gpu_freq_n_line).is_err() {
+                return;
+            }
+            let gpu_freq_n: usize = match gpu_freq_n_line.trim().parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = (&stream).write_all(b"ERR invalid GPU frequency lock count\n");
+                    return;
+                }
+            };
+            let mut gpu_freq_requests = Vec::with_capacity(gpu_freq_n);
+            for _ in 0..gpu_freq_n {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
+                }
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() != 4 {
+                    let _ = (&stream).write_all(b"ERR invalid GPU frequency lock request\n");
+                    return;
+                }
+                let tile = match parts[0].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid GPU frequency tile\n");
+                        return;
+                    }
+                };
+                let gt = match parts[1].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid GPU frequency gt\n");
+                        return;
+                    }
+                };
+                let min_mhz = match parts[2].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid GPU frequency min\n");
+                        return;
+                    }
+                };
+                let max_mhz = match parts[3].parse::<u32>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = (&stream).write_all(b"ERR invalid GPU frequency max\n");
+                        return;
+                    }
+                };
+                if tile > 32
+                    || gt > 32
+                    || !((min_mhz == 0 && max_mhz == 0)
+                        || (valid_freq_mhz(min_mhz)
+                            && valid_freq_mhz(max_mhz)
+                            && min_mhz <= max_mhz))
+                {
+                    let _ = (&stream).write_all(b"ERR invalid GPU frequency values\n");
+                    return;
+                }
+                gpu_freq_requests.push(GpuFreqRequest {
+                    tile,
+                    gt,
+                    min_mhz,
+                    max_mhz,
+                });
+            }
+            let kind = if slots.is_empty() {
+                WaitKind::Exclusive
+            } else {
+                WaitKind::Slot(slots)
+            };
+
+            let write_stream = match stream.try_clone() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+
+            let id;
+            {
+                let mut s = state.lock().unwrap();
+                id = s.alloc_id();
+                let res = s
+                    .resources
+                    .entry(resource.clone())
+                    .or_insert_with(Resource::new);
+
+                if let Some(hold) = res.try_match(&kind) {
+                    let (freq_locks, command_locks) = match build_and_apply_perf_locks(
+                        &freq_requests,
+                        &gpu_freq_requests,
+                        &hold,
+                    ) {
+                        Ok(locks) => locks,
+                        Err(e) => {
+                            let mut stream = write_stream;
+                            let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
+                            let _ = stream.flush();
+                            eprintln!(
+                                "nodemutex[{resource}]: failed to apply frequency lock for {label}: {e}"
+                            );
+                            return;
+                        }
+                    };
+                    let response = match &hold {
+                        Hold::Exclusive => "GRANT\n".to_string(),
+                        Hold::Slot(name) => format!("GRANT {name}\n"),
+                    };
+                    let mut stream = write_stream;
+                    if stream
+                        .write_all(response.as_bytes())
+                        .and_then(|_| stream.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                    eprintln!(
+                        "nodemutex[{resource}]: granted to {label} ({})",
+                        describe_hold(&hold)
+                    );
+                    drop(stream);
+                    res.holders.push(Holder {
+                        id,
+                        label: label.clone(),
+                        hold,
+                        freq_locks,
+                        command_locks,
+                    });
+                } else {
+                    eprintln!(
+                        "nodemutex[{resource}]: {label} queued ({}, position {})",
+                        describe_kind(&kind),
+                        res.waiters.len() + 1
+                    );
+                    res.waiters.push(Waiter {
+                        id,
+                        label: label.clone(),
+                        kind,
+                        freq_requests,
+                        gpu_freq_requests,
+                        stream: write_stream,
+                    });
+                }
+            }
+
+            // Block until the client disconnects.
+            loop {
+                let mut buf = String::new();
+                match reader.read_line(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+
+            let mut s = state.lock().unwrap();
+            s.remove_client(&resource, id);
+        }
+        other => {
+            let _ = (&stream).write_all(format!("ERR unknown verb: {other}\n").as_bytes());
         }
     }
-
-    // Block until the client disconnects.
-    loop {
-        let mut buf = String::new();
-        match reader.read_line(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
-        }
-    }
-
-    // Client gone — clean up.
-    let mut s = state.lock().unwrap();
-    s.remove_client(id);
 }
 
 // ── Client ──────────────────────────────────────────────────────────────────
 
-fn run_client(cmd: &[String]) -> io::Result<ExitCode> {
+fn run_client(
+    resource: &str,
+    slots: &[String],
+    extra_envs: &[String],
+    freq_requests: &[FreqRequest],
+    gpu_freq_requests: &[GpuFreqRequest],
+    cmd: &[String],
+) -> io::Result<ExitCode> {
+    if let Err(msg) = validate_name(resource, "resource") {
+        eprintln!("nodemutex: {msg}");
+        return Ok(ExitCode::from(2));
+    }
+    for s in slots {
+        if let Err(msg) = validate_name(s, "slot") {
+            eprintln!("nodemutex: {msg}");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    for v in extra_envs {
+        if let Err(msg) = validate_env_var(v) {
+            eprintln!("nodemutex: {msg}");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    for req in freq_requests {
+        if !valid_bdf(&req.bdf)
+            || req.tile > 32
+            || req.gt > 32
+            || !valid_freq_mhz(req.min_mhz)
+            || !valid_freq_mhz(req.max_mhz)
+            || req.min_mhz > req.max_mhz
+        {
+            eprintln!("nodemutex: invalid --sysfs-freq request");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    for req in gpu_freq_requests {
+        if req.tile > 32
+            || req.gt > 32
+            || !((req.min_mhz == 0 && req.max_mhz == 0)
+                || (valid_freq_mhz(req.min_mhz)
+                    && valid_freq_mhz(req.max_mhz)
+                    && req.min_mhz <= req.max_mhz))
+        {
+            eprintln!("nodemutex: invalid GPU frequency request");
+            return Ok(ExitCode::from(2));
+        }
+    }
+
     let endpoint = transport::endpoint_display();
     let mut stream = transport::connect().map_err(|e| {
         io::Error::new(
             e.kind(),
-            format!("cannot connect to nodemutex server at {}: {e}", endpoint),
+            format!("cannot connect to nodemutex server at {endpoint}: {e}"),
         )
     })?;
 
     let label = format!("pid={} {}", std::process::id(), cmd.join(" "));
-    stream.write_all(label.as_bytes())?;
-    stream.write_all(b"\n")?;
+    write!(stream, "LOCK {resource}\n{label}\n{}\n", slots.len())?;
+    for s in slots {
+        write!(stream, "{s}\n")?;
+    }
+    writeln!(stream, "{}", freq_requests.len())?;
+    for req in freq_requests {
+        writeln!(
+            stream,
+            "{} {} {} {} {}",
+            req.bdf, req.tile, req.gt, req.min_mhz, req.max_mhz
+        )?;
+    }
+    writeln!(stream, "{}", gpu_freq_requests.len())?;
+    for req in gpu_freq_requests {
+        writeln!(
+            stream,
+            "{} {} {} {}",
+            req.tile, req.gt, req.min_mhz, req.max_mhz
+        )?;
+    }
     stream.flush()?;
 
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut response = String::new();
-    eprintln!("nodemutex: waiting for lock...");
+    if slots.is_empty() {
+        eprintln!("nodemutex: waiting for exclusive lock on '{resource}'...");
+    } else {
+        eprintln!(
+            "nodemutex: waiting for slot on '{resource}' from [{}]...",
+            slots.join(", ")
+        );
+    }
     reader.read_line(&mut response)?;
+    let response = response.trim_end_matches(['\r', '\n']);
 
-    if response.trim() != "GRANT" {
-        eprintln!("nodemutex: unexpected response: {}", response.trim());
+    let granted_slot: Option<String>;
+    if response == "GRANT" {
+        granted_slot = None;
+        eprintln!(
+            "nodemutex: exclusive lock on '{resource}' acquired, running: {}",
+            cmd.join(" ")
+        );
+    } else if let Some(slot) = response.strip_prefix("GRANT ") {
+        granted_slot = Some(slot.to_string());
+        eprintln!(
+            "nodemutex: slot '{slot}' on '{resource}' acquired, running: {}",
+            cmd.join(" ")
+        );
+    } else {
+        eprintln!("nodemutex: unexpected response: {response}");
         return Ok(ExitCode::FAILURE);
     }
 
-    eprintln!("nodemutex: lock acquired, running: {}", cmd.join(" "));
-
-    let status = Command::new(&cmd[0])
+    let mut command = Command::new(&cmd[0]);
+    command
         .args(&cmd[1..])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()?;
+        .stderr(Stdio::inherit());
+    if let Some(slot) = &granted_slot {
+        command.env(DEFAULT_SLOT_ENV, slot);
+        for v in extra_envs {
+            command.env(v, slot);
+        }
+    }
+    let status = command.status()?;
 
-    // Drop stream → server detects disconnect → releases lock.
     drop(reader);
     drop(stream);
 
@@ -257,7 +1056,14 @@ fn run_client(cmd: &[String]) -> io::Result<ExitCode> {
 
 // ── Status ──────────────────────────────────────────────────────────────────
 
-fn run_status() -> io::Result<()> {
+fn run_status(resource: Option<&str>) -> io::Result<()> {
+    if let Some(name) = resource {
+        if let Err(msg) = validate_name(name, "resource") {
+            eprintln!("nodemutex: {msg}");
+            return Ok(());
+        }
+    }
+
     let endpoint = transport::endpoint_display();
     let mut stream = transport::connect().map_err(|e| {
         io::Error::new(
@@ -266,7 +1072,10 @@ fn run_status() -> io::Result<()> {
         )
     })?;
 
-    stream.write_all(b"__status__\n")?;
+    match resource {
+        Some(name) => write!(stream, "STATUS {name}\n")?,
+        None => stream.write_all(b"STATUS\n")?,
+    }
     stream.flush()?;
 
     let reader = BufReader::new(stream);
@@ -282,18 +1091,198 @@ fn usage() -> ! {
     eprintln!(
         "\
 Usage:
-  nodemutex server              Start the lock server
-  nodemutex [--] CMD [ARGS...]  Wait for exclusive access, then run CMD
-  nodemutex status              Show queue status"
+  nodemutex server                                  Start the lock server
+
+  nodemutex [-r|--resource NAME]
+            [--slot SLOT[,SLOT...]]...              Slot pool: pick first free
+            [-e|--env VAR_NAME]...                  slot from candidate list
+            [--max-performance]                     hold granted GPU at max
+            [--sysfs-freq BDF,TILE,GT,MIN,MAX]...   sysfs freq lock while held
+            [--] CMD [ARGS...]                      and export it as VAR=slot
+                                                    (default {DEFAULT_SLOT_ENV});
+                                                    without --slot the resource
+                                                    is held exclusively.
+
+  nodemutex status [-r|--resource NAME]             Show queue status
+
+Resource defaults to \"{DEFAULT_RESOURCE}\" (override via NODEMUTEX_RESOURCE)."
     );
     std::process::exit(2);
+}
+
+fn default_resource() -> String {
+    std::env::var("NODEMUTEX_RESOURCE").unwrap_or_else(|_| DEFAULT_RESOURCE.to_string())
+}
+
+struct ClientFlags {
+    resource: Option<String>,
+    slots: Vec<String>,
+    envs: Vec<String>,
+    freq_requests: Vec<FreqRequest>,
+    gpu_freq_requests: Vec<GpuFreqRequest>,
+}
+
+/// Pull `-r/--resource`, `--slot` (comma-separated, repeatable), `-e/--env`
+/// (repeatable) out of `args`. Stops scanning at the first `--`.
+fn extract_client_flags(args: &[String]) -> Result<(ClientFlags, Vec<String>), String> {
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut flags = ClientFlags {
+        resource: None,
+        slots: Vec::new(),
+        envs: Vec::new(),
+        freq_requests: Vec::new(),
+        gpu_freq_requests: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if a == "-r" || a == "--resource" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            flags.resource = Some(next.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--resource=") {
+            flags.resource = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--slot" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            push_slot_list(&mut flags.slots, next);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--slot=") {
+            push_slot_list(&mut flags.slots, val);
+            i += 1;
+            continue;
+        }
+        if a == "-e" || a == "--env" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            flags.envs.push(next.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--env=") {
+            flags.envs.push(val.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--sysfs-freq" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            flags.freq_requests.push(parse_freq_request(next)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--sysfs-freq=") {
+            flags.freq_requests.push(parse_freq_request(val)?);
+            i += 1;
+            continue;
+        }
+        if a == "--max-performance" {
+            flags.gpu_freq_requests.push(GpuFreqRequest {
+                tile: 0,
+                gt: 0,
+                min_mhz: 0,
+                max_mhz: 0,
+            });
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    Ok((flags, out))
+}
+
+fn parse_freq_request(raw: &str) -> Result<FreqRequest, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 5 {
+        return Err("--sysfs-freq expects BDF,TILE,GT,MIN_MHZ,MAX_MHZ".into());
+    }
+    let tile = parts[1]
+        .parse::<u32>()
+        .map_err(|_| "invalid --sysfs-freq tile".to_string())?;
+    let gt = parts[2]
+        .parse::<u32>()
+        .map_err(|_| "invalid --sysfs-freq gt".to_string())?;
+    let min_mhz = parts[3]
+        .parse::<u32>()
+        .map_err(|_| "invalid --sysfs-freq min".to_string())?;
+    let max_mhz = parts[4]
+        .parse::<u32>()
+        .map_err(|_| "invalid --sysfs-freq max".to_string())?;
+    if !valid_bdf(parts[0])
+        || tile > 32
+        || gt > 32
+        || !valid_freq_mhz(min_mhz)
+        || !valid_freq_mhz(max_mhz)
+        || min_mhz > max_mhz
+    {
+        return Err("invalid --sysfs-freq values".into());
+    }
+    Ok(FreqRequest {
+        bdf: parts[0].to_string(),
+        tile,
+        gt,
+        min_mhz,
+        max_mhz,
+    })
+}
+
+fn push_slot_list(out: &mut Vec<String>, raw: &str) {
+    for s in raw.split(',') {
+        let s = s.trim();
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+}
+
+/// Pull just the resource flag (used for `nodemutex status`).
+fn extract_resource_only(args: &[String]) -> Result<Option<String>, String> {
+    let mut i = 0;
+    let mut resource: Option<String> = None;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--" {
+            break;
+        }
+        if a == "-r" || a == "--resource" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            resource = Some(next.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--resource=") {
+            resource = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(resource)
 }
 
 /// Extract the command to run from args. Supports:
 ///   nodemutex -- sleep 10
 ///   nodemutex sleep 10
 fn extract_cmd(args: &[String]) -> &[String] {
-    // Skip past "--" if present, otherwise take everything after argv[0].
     if let Some(pos) = args.iter().position(|a| a == "--") {
         &args[pos + 1..]
     } else {
@@ -315,17 +1304,39 @@ fn main() -> ExitCode {
             }
         }
         "status" => {
-            if let Err(e) = run_status() {
+            let resource = match extract_resource_only(&args[2..]) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("nodemutex: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(e) = run_status(resource.as_deref()) {
                 eprintln!("nodemutex: {e}");
                 return ExitCode::FAILURE;
             }
         }
         _ => {
-            let cmd = extract_cmd(&args);
+            let (flags, rest) = match extract_client_flags(&args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("nodemutex: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let resource = flags.resource.unwrap_or_else(default_resource);
+            let cmd = extract_cmd(&rest);
             if cmd.is_empty() {
                 usage();
             }
-            match run_client(&cmd.to_vec()) {
+            match run_client(
+                &resource,
+                &flags.slots,
+                &flags.envs,
+                &flags.freq_requests,
+                &flags.gpu_freq_requests,
+                &cmd.to_vec(),
+            ) {
                 Ok(code) => return code,
                 Err(e) => {
                     eprintln!("nodemutex: {e}");

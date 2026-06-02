@@ -979,7 +979,18 @@ fn run_client(
         )
     })?;
 
-    let label = format!("pid={} {}", std::process::id(), cmd.join(" "));
+    // The label is a single protocol line, so it MUST NOT contain newlines.
+    // cmd.join(" ") can embed \n/\r when a command argument is multi-line
+    // (e.g. an `sh -c '...'` block with several statements, as the archerd
+    // kexec/power helpers use); leaking those into the wire desyncs the
+    // line-framed LOCK protocol and the server then misreads the next line as
+    // the slot count -> "ERR invalid slot count". Collapse any CR/LF to spaces;
+    // the label is cosmetic (status display only), so this is lossless intent.
+    let raw_label = format!("pid={} {}", std::process::id(), cmd.join(" "));
+    let label: String = raw_label
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
     write!(stream, "LOCK {resource}\n{label}\n{}\n", slots.len())?;
     for s in slots {
         write!(stream, "{s}\n")?;

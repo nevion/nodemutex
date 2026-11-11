@@ -93,6 +93,19 @@ $env:NODEMUTEX_ADDR = "127.0.0.1:45231"
 .\target\release\nodemutex.exe -r nvidia --slot 0,1 -e CUDA_VISIBLE_DEVICES -- python train.py
 ```
 
+## Memory gate
+
+The server default is 80% of memory in use. It does not grant the next job while usage is above that. Usage is total physical memory minus memory the OS still reports as available. On Linux that is `MemAvailable`, tightened by a cgroup memory limit when one is set.
+
+```bash
+nodemutex server --mem-threshold 75
+NODEMUTEX_MEM_THRESHOLD=75 nodemutex server
+nodemutex --mem-threshold 50 -- ./train.py
+nodemutex --nomem -- ./must-run-now
+```
+
+`--nomem` is per job. `--mem-threshold` on `server` is the default; on a job it replaces that default for the one job. Restart an already-running server after upgrading so it enforces the gate.
+
 ## Failure interpretation
 
 - `status` fails immediately: wrong endpoint, missing server, or missing binary

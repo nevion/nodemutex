@@ -4,7 +4,9 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
+mod mem;
 mod transport;
 
 use transport::{Listener as ServerListener, Stream as ServerStream};
@@ -12,6 +14,9 @@ use transport::{Listener as ServerListener, Stream as ServerStream};
 const DEFAULT_RESOURCE: &str = "default";
 const DEFAULT_SLOT_ENV: &str = "NODEMUTEX_SLOT";
 const MAX_NAME_LEN: usize = 256;
+const DEFAULT_MEM_THRESHOLD: u8 = 80;
+const MEMORY_POLL: Duration = Duration::from_millis(250);
+const MEMORY_LOG_EVERY: Duration = Duration::from_secs(5);
 
 // ── Server ──────────────────────────────────────────────────────────────────
 
@@ -38,10 +43,31 @@ enum WaitKind {
 struct Waiter {
     id: u64,
     label: String,
+    nomem: bool,
+    /// `None` uses the server default.
+    mem_threshold: Option<u8>,
     kind: WaitKind,
     freq_requests: Vec<FreqRequest>,
     gpu_freq_requests: Vec<GpuFreqRequest>,
     stream: ServerStream,
+    /// Last time a WAIT line was sent for this waiter. Notices are at most every 5s.
+    last_hold_notice: Option<Instant>,
+}
+
+impl Waiter {
+    fn display(&self) -> String {
+        let mut out = self.label.clone();
+        if self.nomem {
+            out.push_str(" [nomem]");
+        } else if let Some(threshold) = self.mem_threshold {
+            out.push_str(&format!(" [mem {threshold}%]"));
+        }
+        out
+    }
+
+    fn threshold(&self, server_default: u8) -> u8 {
+        self.mem_threshold.unwrap_or(server_default)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +120,11 @@ impl Resource {
     /// Return what could be granted to this waiter against the current holders,
     /// or None if it must keep waiting.
     fn try_match(&self, kind: &WaitKind) -> Option<Hold> {
-        if self.holders.iter().any(|h| matches!(h.hold, Hold::Exclusive)) {
+        if self
+            .holders
+            .iter()
+            .any(|h| matches!(h.hold, Hold::Exclusive))
+        {
             return None;
         }
         match kind {
@@ -124,15 +154,27 @@ impl Resource {
 
     /// Walk the FIFO waiter list and grant any that can run now. A blocked
     /// waiter does not stop the scan, so a "slot 0 only" waiter cannot
-    /// permanently park a "slot 1" waiter behind it.
-    fn try_advance(&mut self, name: &str) {
+    /// permanently park a "slot 1" waiter behind it. A memory hold also
+    /// leaves the waiter in place and does not stop the scan.
+    fn try_advance(&mut self, name: &str, default_threshold: u8, gate: &mut MemGate) {
         let mut i = 0;
         while i < self.waiters.len() {
             let Some(hold) = self.try_match(&self.waiters[i].kind) else {
                 i += 1;
                 continue;
             };
+            if !self.waiters[i].nomem {
+                let threshold = self.waiters[i].threshold(default_threshold);
+                if let Some(tenths) = memory_hold_tenths(gate, threshold) {
+                    if !notify_memory_hold(&mut self.waiters, i, name, tenths, threshold) {
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
             let waiter = self.waiters.remove(i);
+            let shown = waiter.display();
             let (freq_locks, command_locks) = match build_and_apply_perf_locks(
                 &waiter.freq_requests,
                 &waiter.gpu_freq_requests,
@@ -143,10 +185,7 @@ impl Resource {
                     let mut stream = waiter.stream;
                     let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
                     let _ = stream.flush();
-                    eprintln!(
-                        "nodemutex[{name}]: failed to apply frequency lock for {}: {e}",
-                        waiter.label
-                    );
+                    eprintln!("nodemutex[{name}]: failed to apply frequency lock for {shown}: {e}");
                     continue;
                 }
             };
@@ -160,15 +199,11 @@ impl Resource {
                 .and_then(|_| stream.flush())
                 .is_ok();
             if !ok {
-                eprintln!(
-                    "nodemutex[{name}]: {} disconnected while queued",
-                    waiter.label
-                );
+                eprintln!("nodemutex[{name}]: {shown} disconnected while queued");
                 continue;
             }
             eprintln!(
-                "nodemutex[{name}]: granted to {} ({})",
-                waiter.label,
+                "nodemutex[{name}]: granted to {shown} ({})",
                 describe_hold(&hold)
             );
             // `stream` (the waiter's write half) is dropped here; the
@@ -177,13 +212,71 @@ impl Resource {
             drop(stream);
             self.holders.push(Holder {
                 id: waiter.id,
-                label: waiter.label,
+                label: shown,
                 hold,
                 freq_locks,
                 command_locks,
             });
         }
     }
+}
+
+struct MemGate {
+    warned_unknown: bool,
+}
+
+/// `Some(tenths)` when used memory is above `threshold`. Unknown memory fails open.
+fn memory_hold_tenths(gate: &mut MemGate, threshold: u8) -> Option<u32> {
+    match mem::sample() {
+        Some(sample) => mem::exceeds_threshold(&sample, threshold),
+        None => {
+            if !gate.warned_unknown {
+                eprintln!("nodemutex: memory usage unavailable; granting without a memory check");
+                gate.warned_unknown = true;
+            }
+            None
+        }
+    }
+}
+
+/// Tell `index` it is waiting on memory. `false` means that waiter was removed.
+fn notify_memory_hold(
+    waiters: &mut Vec<Waiter>,
+    index: usize,
+    name: &str,
+    tenths: u32,
+    threshold: u8,
+) -> bool {
+    let due = match waiters[index].last_hold_notice {
+        Some(at) => at.elapsed() >= MEMORY_LOG_EVERY,
+        None => true,
+    };
+    if !due {
+        return true;
+    }
+    let shown = waiters[index].display();
+    eprintln!(
+        "nodemutex[{name}]: holding {shown}: memory {} used, threshold {threshold}%",
+        mem::format_percent(tenths)
+    );
+    let msg = format!(
+        "WAIT memory {} used, threshold {threshold}%\n",
+        mem::format_percent(tenths)
+    );
+    let write_result = {
+        let waiter = &mut waiters[index];
+        waiter
+            .stream
+            .write_all(msg.as_bytes())
+            .and_then(|_| waiter.stream.flush())
+    };
+    if write_result.is_err() {
+        eprintln!("nodemutex[{name}]: {shown} disconnected while waiting for memory");
+        waiters.remove(index);
+        return false;
+    }
+    waiters[index].last_hold_notice = Some(Instant::now());
+    true
 }
 
 fn describe_hold(h: &Hold) -> String {
@@ -391,10 +484,14 @@ fn apply_command_perf_locks(
     if slot.starts_with("level_zero:") {
         return Ok(Vec::new());
     }
-    if let Some(device) = slot_device_id(slot, "cuda:").or_else(|| slot_device_id(slot, "nvidia:")) {
+    if let Some(device) = slot_device_id(slot, "cuda:").or_else(|| slot_device_id(slot, "nvidia:"))
+    {
         let max_clock = query_nvidia_max_graphics_clock(device)?;
         run_perf_command("nvidia-smi", &["-i", device, "-pm", "1"])?;
-        run_perf_command("nvidia-smi", &["-i", device, "-lgc", &format!("{max_clock},{max_clock}")])?;
+        run_perf_command(
+            "nvidia-smi",
+            &["-i", device, "-lgc", &format!("{max_clock},{max_clock}")],
+        )?;
         return Ok(vec![CommandPerfLock::Nvidia {
             device: device.to_string(),
         }]);
@@ -475,13 +572,17 @@ fn restore_freq_locks(locks: &[AppliedFreqLock]) {
 struct ServerState {
     next_id: u64,
     resources: BTreeMap<String, Resource>,
+    mem_threshold: u8,
+    warned_unknown_memory: bool,
 }
 
 impl ServerState {
-    fn new() -> Self {
+    fn new(mem_threshold: u8) -> Self {
         Self {
             next_id: 0,
             resources: BTreeMap::new(),
+            mem_threshold,
+            warned_unknown_memory: false,
         }
     }
 
@@ -492,27 +593,61 @@ impl ServerState {
     }
 
     fn remove_client(&mut self, resource: &str, id: u64) {
-        let Some(res) = self.resources.get_mut(resource) else {
-            return;
-        };
-
-        if let Some(pos) = res.holders.iter().position(|h| h.id == id) {
-            let h = res.holders.remove(pos);
-            restore_command_perf_locks(&h.command_locks);
-            restore_freq_locks(&h.freq_locks);
-            eprintln!(
-                "nodemutex[{resource}]: {} released ({})",
-                h.label,
-                describe_hold(&h.hold)
-            );
-            res.try_advance(resource);
-        } else if let Some(pos) = res.waiters.iter().position(|w| w.id == id) {
-            let w = res.waiters.remove(pos);
-            eprintln!("nodemutex[{resource}]: {} left queue", w.label);
+        let mut released = false;
+        if let Some(res) = self.resources.get_mut(resource) {
+            if let Some(pos) = res.holders.iter().position(|h| h.id == id) {
+                let h = res.holders.remove(pos);
+                restore_command_perf_locks(&h.command_locks);
+                restore_freq_locks(&h.freq_locks);
+                eprintln!(
+                    "nodemutex[{resource}]: {} released ({})",
+                    h.label,
+                    describe_hold(&h.hold)
+                );
+                released = true;
+            } else if let Some(pos) = res.waiters.iter().position(|w| w.id == id) {
+                let w = res.waiters.remove(pos);
+                eprintln!("nodemutex[{resource}]: {} left queue", w.label);
+            }
         }
-
-        if res.is_idle() {
+        if released {
+            self.advance(resource);
+        } else if self
+            .resources
+            .get(resource)
+            .is_some_and(|res| res.is_idle())
+        {
             self.resources.remove(resource);
+        }
+    }
+
+    /// Grant whatever the memory gate and the slot scan allow on one resource.
+    fn advance(&mut self, name: &str) {
+        let default_threshold = self.mem_threshold;
+        let mut gate = MemGate {
+            warned_unknown: self.warned_unknown_memory,
+        };
+        let idle = if let Some(res) = self.resources.get_mut(name) {
+            res.try_advance(name, default_threshold, &mut gate);
+            res.is_idle()
+        } else {
+            false
+        };
+        self.warned_unknown_memory = gate.warned_unknown;
+        if idle {
+            self.resources.remove(name);
+        }
+    }
+
+    fn advance_all(&mut self) {
+        let names: Vec<String> = self
+            .resources
+            .iter()
+            .filter(|(_, res)| !res.waiters.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in names {
+            self.advance(&name);
         }
     }
 
@@ -532,6 +667,7 @@ impl ServerState {
                 Some(name) => out.push_str(&format!("resource '{name}': idle\n")),
                 None => out.push_str("(no active resources)\n"),
             }
+            out.push_str(&self.memory_status_line());
             return out;
         }
 
@@ -558,24 +694,52 @@ impl ServerState {
                     out.push_str(&format!(
                         "    {}. {} [{}]\n",
                         i + 1,
-                        w.label,
+                        w.display(),
                         describe_kind(&w.kind)
                     ));
                 }
             }
         }
+        out.push_str(&self.memory_status_line());
         out
+    }
+
+    fn memory_status_line(&self) -> String {
+        let threshold = self.mem_threshold;
+        match mem::sample() {
+            Some(sample) => {
+                let holding = self.resources.values().any(|res| {
+                    res.waiters.iter().any(|waiter| {
+                        if waiter.nomem {
+                            return false;
+                        }
+                        res.try_match(&waiter.kind).is_some()
+                            && mem::exceeds_threshold(&sample, waiter.threshold(self.mem_threshold))
+                                .is_some()
+                    })
+                });
+                mem::format_status(&sample, threshold, holding)
+            }
+            None => format!("memory: unknown, threshold {threshold}%\n"),
+        }
     }
 }
 
-fn run_server() -> io::Result<()> {
+fn run_server(mem_threshold: u8) -> io::Result<()> {
     let listener: ServerListener = transport::bind()?;
     eprintln!(
         "nodemutex: server listening on {}",
         transport::endpoint_display()
     );
+    eprintln!("nodemutex: memory threshold {mem_threshold}% (--nomem bypasses it for one job)");
+    if mem::sample().is_none() {
+        eprintln!(
+            "nodemutex: warning: cannot read memory usage; jobs will be granted without a memory check"
+        );
+    }
 
-    let state = Arc::new(Mutex::new(ServerState::new()));
+    let state = Arc::new(Mutex::new(ServerState::new(mem_threshold)));
+    spawn_memory_poller(Arc::clone(&state));
 
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -585,12 +749,23 @@ fn run_server() -> io::Result<()> {
                 continue;
             }
         };
+        transport::prepare_stream(&stream);
 
         let state = Arc::clone(&state);
         thread::spawn(move || handle_client(stream, state));
     }
 
     Ok(())
+}
+
+fn spawn_memory_poller(state: Arc<Mutex<ServerState>>) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(MEMORY_POLL);
+            let mut state = state.lock().unwrap();
+            state.advance_all();
+        }
+    });
 }
 
 fn validate_name(name: &str, kind: &str) -> Result<(), String> {
@@ -613,7 +788,9 @@ fn validate_env_var(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let first = chars.next().unwrap();
     if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(format!("env var '{name}' must start with letter or underscore"));
+        return Err(format!(
+            "env var '{name}' must start with letter or underscore"
+        ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!("env var '{name}' contains invalid characters"));
@@ -829,6 +1006,7 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
             } else {
                 WaitKind::Slot(slots)
             };
+            let (nomem, mem_threshold, label) = parse_mem_label(&label);
 
             let write_stream = match stream.try_clone() {
                 Ok(s) => s,
@@ -844,61 +1022,36 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
                     .entry(resource.clone())
                     .or_insert_with(Resource::new);
 
-                if let Some(hold) = res.try_match(&kind) {
-                    let (freq_locks, command_locks) = match build_and_apply_perf_locks(
-                        &freq_requests,
-                        &gpu_freq_requests,
-                        &hold,
-                    ) {
-                        Ok(locks) => locks,
-                        Err(e) => {
-                            let mut stream = write_stream;
-                            let _ = stream.write_all(format!("ERR {e}\n").as_bytes());
-                            let _ = stream.flush();
-                            eprintln!(
-                                "nodemutex[{resource}]: failed to apply frequency lock for {label}: {e}"
-                            );
-                            return;
-                        }
-                    };
-                    let response = match &hold {
-                        Hold::Exclusive => "GRANT\n".to_string(),
-                        Hold::Slot(name) => format!("GRANT {name}\n"),
-                    };
-                    let mut stream = write_stream;
-                    if stream
-                        .write_all(response.as_bytes())
-                        .and_then(|_| stream.flush())
-                        .is_err()
-                    {
-                        return;
-                    }
+                // Always enqueue, then scan from the front. An immediate grant
+                // here would let a new arrival take a slot from an earlier
+                // waiter that is only waiting on memory.
+                let queued_for_lock = res.try_match(&kind).is_none();
+                res.waiters.push(Waiter {
+                    id,
+                    label,
+                    nomem,
+                    mem_threshold,
+                    kind,
+                    freq_requests,
+                    gpu_freq_requests,
+                    stream: write_stream,
+                    last_hold_notice: None,
+                });
+                s.advance(&resource);
+                if queued_for_lock
+                    && let Some(res) = s.resources.get(&resource)
+                    && let Some((position, waiter)) = res
+                        .waiters
+                        .iter()
+                        .enumerate()
+                        .find(|(_, waiter)| waiter.id == id)
+                {
                     eprintln!(
-                        "nodemutex[{resource}]: granted to {label} ({})",
-                        describe_hold(&hold)
+                        "nodemutex[{resource}]: {} queued ({}, position {})",
+                        waiter.display(),
+                        describe_kind(&waiter.kind),
+                        position + 1
                     );
-                    drop(stream);
-                    res.holders.push(Holder {
-                        id,
-                        label: label.clone(),
-                        hold,
-                        freq_locks,
-                        command_locks,
-                    });
-                } else {
-                    eprintln!(
-                        "nodemutex[{resource}]: {label} queued ({}, position {})",
-                        describe_kind(&kind),
-                        res.waiters.len() + 1
-                    );
-                    res.waiters.push(Waiter {
-                        id,
-                        label: label.clone(),
-                        kind,
-                        freq_requests,
-                        gpu_freq_requests,
-                        stream: write_stream,
-                    });
                 }
             }
 
@@ -922,12 +1075,18 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
 
 // ── Client ──────────────────────────────────────────────────────────────────
 
+struct JobMem {
+    nomem: bool,
+    threshold: Option<u8>,
+}
+
 fn run_client(
     resource: &str,
     slots: &[String],
     extra_envs: &[String],
     freq_requests: &[FreqRequest],
     gpu_freq_requests: &[GpuFreqRequest],
+    mem: JobMem,
     cmd: &[String],
 ) -> io::Result<ExitCode> {
     if let Err(msg) = validate_name(resource, "resource") {
@@ -978,6 +1137,7 @@ fn run_client(
             format!("cannot connect to nodemutex server at {endpoint}: {e}"),
         )
     })?;
+    transport::prepare_stream(&stream);
 
     // The label is a single protocol line, so it MUST NOT contain newlines.
     // cmd.join(" ") can embed \n/\r when a command argument is multi-line
@@ -986,7 +1146,18 @@ fn run_client(
     // line-framed LOCK protocol and the server then misreads the next line as
     // the slot count -> "ERR invalid slot count". Collapse any CR/LF to spaces;
     // the label is cosmetic (status display only), so this is lossless intent.
-    let raw_label = format!("pid={} {}", std::process::id(), cmd.join(" "));
+    // Memory flags ride in that same line (`MEM <0|1> <-|PCT> <label>`) so an
+    // old server, which reads a fixed number of lines, is not asked for another.
+    let nomem_flag = if mem.nomem { "1" } else { "0" };
+    let threshold_flag = match mem.threshold {
+        Some(threshold) => threshold.to_string(),
+        None => "-".to_string(),
+    };
+    let raw_label = format!(
+        "MEM {nomem_flag} {threshold_flag} pid={} {}",
+        std::process::id(),
+        cmd.join(" ")
+    );
     let label: String = raw_label
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -1014,7 +1185,6 @@ fn run_client(
     stream.flush()?;
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut response = String::new();
     if slots.is_empty() {
         eprintln!("nodemutex: waiting for exclusive lock on '{resource}'...");
     } else {
@@ -1023,25 +1193,39 @@ fn run_client(
             slots.join(", ")
         );
     }
-    reader.read_line(&mut response)?;
-    let response = response.trim_end_matches(['\r', '\n']);
 
     let granted_slot: Option<String>;
-    if response == "GRANT" {
-        granted_slot = None;
-        eprintln!(
-            "nodemutex: exclusive lock on '{resource}' acquired, running: {}",
-            cmd.join(" ")
-        );
-    } else if let Some(slot) = response.strip_prefix("GRANT ") {
-        granted_slot = Some(slot.to_string());
-        eprintln!(
-            "nodemutex: slot '{slot}' on '{resource}' acquired, running: {}",
-            cmd.join(" ")
-        );
-    } else {
-        eprintln!("nodemutex: unexpected response: {response}");
-        return Ok(ExitCode::FAILURE);
+    loop {
+        let mut response = String::new();
+        let read = reader.read_line(&mut response)?;
+        if read == 0 {
+            eprintln!("nodemutex: server closed the connection while waiting");
+            return Ok(ExitCode::FAILURE);
+        }
+        let response = response.trim_end_matches(['\r', '\n']);
+        if response == "GRANT" {
+            granted_slot = None;
+            eprintln!(
+                "nodemutex: exclusive lock on '{resource}' acquired, running: {}",
+                cmd.join(" ")
+            );
+            break;
+        } else if let Some(slot) = response.strip_prefix("GRANT ") {
+            granted_slot = Some(slot.to_string());
+            eprintln!(
+                "nodemutex: slot '{slot}' on '{resource}' acquired, running: {}",
+                cmd.join(" ")
+            );
+            break;
+        } else if let Some(detail) = response.strip_prefix("WAIT ") {
+            eprintln!("nodemutex: {detail}");
+        } else if let Some(detail) = response.strip_prefix("ERR ") {
+            eprintln!("nodemutex: {detail}");
+            return Ok(ExitCode::FAILURE);
+        } else {
+            eprintln!("nodemutex: unexpected response: {response}");
+            return Ok(ExitCode::FAILURE);
+        }
     }
 
     let mut command = Command::new(&cmd[0]);
@@ -1082,6 +1266,7 @@ fn run_status(resource: Option<&str>) -> io::Result<()> {
             format!("cannot connect to server at {endpoint}: {e}"),
         )
     })?;
+    transport::prepare_stream(&stream);
 
     match resource {
         Some(name) => write!(stream, "STATUS {name}\n")?,
@@ -1102,23 +1287,96 @@ fn usage() -> ! {
     eprintln!(
         "\
 Usage:
-  nodemutex server                                  Start the lock server
+  nodemutex server [--mem-threshold PCT]            Start the lock server
+                                                    PCT is 0-100 (default 80).
+                                                    Jobs wait while memory use
+                                                    is above that percent.
+                                                    NODEMUTEX_MEM_THRESHOLD
+                                                    sets the default.
 
   nodemutex [-r|--resource NAME]
             [--slot SLOT[,SLOT...]]...              Slot pool: pick first free
             [-e|--env VAR_NAME]...                  slot from candidate list
             [--max-performance]                     hold granted GPU at max
             [--sysfs-freq BDF,TILE,GT,MIN,MAX]...   sysfs freq lock while held
+            [--mem-threshold PCT]                   per-job memory percent
+            [--nomem]                               start even if memory is high
             [--] CMD [ARGS...]                      and export it as VAR=slot
                                                     (default {DEFAULT_SLOT_ENV});
                                                     without --slot the resource
                                                     is held exclusively.
 
-  nodemutex status [-r|--resource NAME]             Show queue status
+  nodemutex status [-r|--resource NAME]             Show queue and memory status
 
 Resource defaults to \"{DEFAULT_RESOURCE}\" (override via NODEMUTEX_RESOURCE)."
     );
     std::process::exit(2);
+}
+
+fn parse_threshold(raw: &str) -> Result<u8, String> {
+    let raw = raw.trim().trim_end_matches('%');
+    match raw.parse::<u8>() {
+        Ok(value) if value <= 100 => Ok(value),
+        _ => Err(format!(
+            "mem-threshold must be an integer from 0 to 100, got {raw}"
+        )),
+    }
+}
+
+fn parse_server_flags(args: &[String], env_threshold: Option<&str>) -> Result<u8, String> {
+    let mut threshold = match env_threshold {
+        Some(value) => parse_threshold(value)?,
+        None => DEFAULT_MEM_THRESHOLD,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--mem-threshold" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "mem-threshold needs a percent from 0 to 100".to_string())?;
+            threshold = parse_threshold(value)?;
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--mem-threshold=") {
+            threshold = parse_threshold(value)?;
+            index += 1;
+        } else {
+            return Err(format!("unknown server argument: {arg}"));
+        }
+    }
+    Ok(threshold)
+}
+
+/// `MEM <0|1> <-|PCT> <label>`. Anything else is a legacy label.
+fn parse_mem_label(line: &str) -> (bool, Option<u8>, String) {
+    let legacy = (false, None, line.to_string());
+    let Some(rest) = line.strip_prefix("MEM ") else {
+        return legacy;
+    };
+    let mut parts = rest.splitn(3, ' ');
+    let (Some(nomem_text), Some(threshold_text), Some(label)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return legacy;
+    };
+    if label.is_empty() {
+        return legacy;
+    }
+    let nomem = match nomem_text {
+        "1" => true,
+        "0" => false,
+        _ => return (false, None, line.to_string()),
+    };
+    let mem_threshold = if threshold_text == "-" {
+        None
+    } else {
+        match threshold_text.parse::<u8>() {
+            Ok(value) if value <= 100 => Some(value),
+            _ => return (false, None, line.to_string()),
+        }
+    };
+    (nomem, mem_threshold, label.to_string())
 }
 
 fn default_resource() -> String {
@@ -1131,6 +1389,8 @@ struct ClientFlags {
     envs: Vec<String>,
     freq_requests: Vec<FreqRequest>,
     gpu_freq_requests: Vec<GpuFreqRequest>,
+    nomem: bool,
+    mem_threshold: Option<u8>,
 }
 
 /// Pull `-r/--resource`, `--slot` (comma-separated, repeatable), `-e/--env`
@@ -1143,6 +1403,8 @@ fn extract_client_flags(args: &[String]) -> Result<(ClientFlags, Vec<String>), S
         envs: Vec::new(),
         freq_requests: Vec::new(),
         gpu_freq_requests: Vec::new(),
+        nomem: false,
+        mem_threshold: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1210,6 +1472,24 @@ fn extract_client_flags(args: &[String]) -> Result<(ClientFlags, Vec<String>), S
                 min_mhz: 0,
                 max_mhz: 0,
             });
+            i += 1;
+            continue;
+        }
+        if a == "--nomem" {
+            flags.nomem = true;
+            i += 1;
+            continue;
+        }
+        if a == "--mem-threshold" {
+            let next = args
+                .get(i + 1)
+                .ok_or_else(|| format!("{a} requires an argument"))?;
+            flags.mem_threshold = Some(parse_threshold(next)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--mem-threshold=") {
+            flags.mem_threshold = Some(parse_threshold(val)?);
             i += 1;
             continue;
         }
@@ -1309,7 +1589,18 @@ fn main() -> ExitCode {
 
     match args[1].as_str() {
         "server" => {
-            if let Err(e) = run_server() {
+            let env_threshold = match std::env::var("NODEMUTEX_MEM_THRESHOLD") {
+                Ok(value) if !value.trim().is_empty() => Some(value),
+                _ => None,
+            };
+            let threshold = match parse_server_flags(&args[2..], env_threshold.as_deref()) {
+                Ok(threshold) => threshold,
+                Err(e) => {
+                    eprintln!("nodemutex: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(e) = run_server(threshold) {
                 eprintln!("nodemutex server error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -1346,7 +1637,11 @@ fn main() -> ExitCode {
                 &flags.envs,
                 &flags.freq_requests,
                 &flags.gpu_freq_requests,
-                &cmd.to_vec(),
+                JobMem {
+                    nomem: flags.nomem,
+                    threshold: flags.mem_threshold,
+                },
+                cmd,
             ) {
                 Ok(code) => return code,
                 Err(e) => {
@@ -1358,4 +1653,79 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    #[test]
+    fn server_threshold_flag_overrides_env_and_default() {
+        assert_eq!(parse_server_flags(&[], None).unwrap(), 80);
+        assert_eq!(parse_server_flags(&[], Some("70")).unwrap(), 70);
+        assert_eq!(
+            parse_server_flags(&args(&["--mem-threshold", "60"]), Some("70")).unwrap(),
+            60
+        );
+        assert_eq!(
+            parse_server_flags(&args(&["--mem-threshold=90%"]), None).unwrap(),
+            90
+        );
+    }
+
+    #[test]
+    fn rejects_threshold_outside_0_to_100() {
+        let err = parse_server_flags(&args(&["--mem-threshold", "101"]), None).unwrap_err();
+        assert!(err.contains("0 to 100"), "{err}");
+    }
+
+    #[test]
+    fn mem_flags_stop_at_the_command_separator() {
+        let (flags, rest) = extract_client_flags(&args(&[
+            "nodemutex",
+            "--nomem",
+            "--mem-threshold",
+            "50",
+            "--slot",
+            "cuda:0",
+            "--",
+            "python",
+            "train.py",
+            "--epochs",
+            "1",
+        ]))
+        .unwrap();
+        assert!(flags.nomem);
+        assert_eq!(flags.mem_threshold, Some(50));
+        assert_eq!(flags.slots, args(&["cuda:0"]));
+        assert_eq!(
+            extract_cmd(&rest),
+            args(&["python", "train.py", "--epochs", "1"]).as_slice()
+        );
+    }
+
+    #[test]
+    fn mem_label_carries_nomem_and_threshold() {
+        let (nomem, threshold, label) = parse_mem_label("MEM 1 40 pid=9 ./train.py --epochs 1");
+        assert!(nomem);
+        assert_eq!(threshold, Some(40));
+        assert_eq!(label, "pid=9 ./train.py --epochs 1");
+
+        let (nomem, threshold, label) = parse_mem_label("MEM 0 - pid=9 ./train.py");
+        assert!(!nomem);
+        assert_eq!(threshold, None);
+        assert_eq!(label, "pid=9 ./train.py");
+    }
+
+    #[test]
+    fn legacy_label_uses_server_threshold() {
+        let (nomem, threshold, label) = parse_mem_label("pid=9 ./train.py");
+        assert!(!nomem);
+        assert_eq!(threshold, None);
+        assert_eq!(label, "pid=9 ./train.py");
+    }
 }

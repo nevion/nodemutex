@@ -57,6 +57,13 @@ pub fn connect() -> io::Result<Stream> {
     Stream::connect(socket_addr())
 }
 
+pub fn prepare_stream(stream: &Stream) {
+    #[cfg(windows)]
+    let _ = stream.set_nodelay(true);
+    #[cfg(not(windows))]
+    let _ = stream;
+}
+
 #[cfg(unix)]
 pub fn endpoint_display() -> String {
     socket_path().display().to_string()

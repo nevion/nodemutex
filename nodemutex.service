@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+# Jobs wait while memory use is above this percent. The default is 80.
+# Environment=NODEMUTEX_MEM_THRESHOLD=80
 ExecStart=/usr/local/bin/nodemutex server
 CapabilityBoundingSet=CAP_DAC_OVERRIDE
 AmbientCapabilities=CAP_DAC_OVERRIDE

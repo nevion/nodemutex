@@ -33,9 +33,12 @@ nodemutex -r intel \
   --max-performance \
   -- ./bench
 
-# See who's running and who's queued (all resources, or just one):
+# See who's running, who's queued, and current memory use:
 nodemutex status
 nodemutex status --resource intel
+
+# Start this job even when memory use is above the threshold:
+nodemutex --nomem -- ./must-run-now
 ```
 
 The default resource name is `default`. Set it via `--resource NAME` / `-r NAME`,
@@ -58,6 +61,23 @@ server constructs the sysfs path itself and does not accept arbitrary paths.
 The installed service grants `CAP_DAC_OVERRIDE` to `nodemutex` so the daemon can
 write root-owned sysfs frequency files without making benchmark commands
 privileged.
+
+## Memory gate
+
+The server does not start a queued job while more than 80% of memory is in use. "In use" is total physical memory minus memory the OS still reports as available (Linux `MemAvailable`, including a cgroup limit when one is set). The job stays queued until usage is at or below the threshold. A job that passes `--nomem` is started anyway. A memory hold does not block a later job that can run, including one passed `--nomem`.
+
+```bash
+# Server default is 80. This sets it to 75:
+nodemutex server --mem-threshold 75
+
+# Or, for the systemd service, without changing the unit command:
+# Environment=NODEMUTEX_MEM_THRESHOLD=75
+
+# This job waits until usage is at or below 50%, even if the server default is higher:
+nodemutex --mem-threshold 50 -- ./careful-job
+```
+
+`--mem-threshold` takes an integer percent from 0 to 100. On a job, it overrides the server value for that job only. Restart a server that was started before this flag existed; an old server grants jobs without checking memory.
 
 ## Install
 
@@ -102,6 +122,7 @@ GitHub Actions builds release archives for Linux, macOS, and Windows on tagged r
 
 - **Server** listens on a local transport and maintains a FIFO queue of clients.
 - **Client** connects, sends a label, and blocks until the server writes `GRANT`.
-- When the client's command exits (or crashes), the socket closes, the server detects EOF, and grants to the next waiter.
+- The server also waits to grant while memory use is above the threshold, unless that job passed `--nomem`.
+- When the client's command exits (or crashes), the socket closes, the server detects EOF, and grants to the next waiter when memory allows it.
 
 No external dependencies — pure Rust standard library.

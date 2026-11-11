@@ -1,6 +1,6 @@
 ---
 name: nodemutex
-description: Serialize exclusive single-host work with nodemutex. Use when Codex needs to run commands that must not overlap on one machine, key separate FIFO queues by resource name (GPU vendor, database, build cache, etc.), reserve one slot from a candidate pool (e.g. `--slot level_zero:0,level_zero:1` and read it back as `$NODEMUTEX_SLOT` / `$ONEAPI_DEVICE_SELECTOR`), inspect or start a nodemutex server, choose safe Linux/macOS/FreeBSD/Windows/container endpoint overrides, or wrap jobs in `nodemutex --resource NAME --slot ... -- ...` while keeping the same user-facing CLI across platforms.
+description: Serialize exclusive single-host work with nodemutex. Use when Codex needs to run commands that must not overlap on one machine, key separate FIFO queues by resource name (GPU vendor, database, build cache, etc.), reserve one slot from a candidate pool (e.g. `--slot level_zero:0,level_zero:1` and read it back as `$NODEMUTEX_SLOT` / `$ONEAPI_DEVICE_SELECTOR`), wait until memory use is at or below a threshold before a job starts, inspect or start a nodemutex server, choose safe Linux/macOS/FreeBSD/Windows/container endpoint overrides, or wrap jobs in `nodemutex --resource NAME --slot ... -- ...` while keeping the same user-facing CLI across platforms.
 ---
 
 # Nodemutex
@@ -31,7 +31,10 @@ A single nodemutex server hosts many independent queues, one per **resource name
    - Pass `--socket` on Unix or `--addr` on Windows when you need an isolated endpoint.
 7. Run the protected command.
    - `nodemutex -r NAME --slot A,B -e ONEAPI_DEVICE_SELECTOR -- <command> ...`
-8. Inspect with `nodemutex status` (all resources) or `nodemutex status --resource NAME`.
+   - The server does not start a job while memory use is above its threshold (default 80%). `nodemutex status` includes the current usage.
+   - Pass `--nomem` only when that job must start even if memory is above the threshold.
+   - Pass `--mem-threshold PCT` on a job to override the server percent for that job. `PCT` is an integer from 0 to 100.
+8. Inspect with `nodemutex status` (all resources) or `nodemutex status --resource NAME`. A line beginning with `memory:` reports usage, and `(holding)` means a queued job is waiting for memory.
 
 ## Quick Commands
 

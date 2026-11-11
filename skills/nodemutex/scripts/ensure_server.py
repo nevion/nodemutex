@@ -15,6 +15,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--binary", default="nodemutex", help="Path to the nodemutex binary")
     parser.add_argument("--socket", help="Unix socket path override")
     parser.add_argument("--addr", help="Windows TCP address override, for example 127.0.0.1:45231")
+    parser.add_argument(
+        "--mem-threshold",
+        help="Do not grant jobs while memory use is above this percent (0-100, server default 80)",
+    )
     parser.add_argument("--log-file", help="Log file for the started server")
     parser.add_argument("--timeout", type=float, default=5.0, help="Seconds to wait for readiness")
     return parser.parse_args()
@@ -53,7 +57,9 @@ def default_log_file() -> Path:
     return Path.cwd() / ".nodemutex" / "server.log"
 
 
-def spawn_server(binary: str, env: dict[str, str], log_file: Path) -> subprocess.Popen[bytes]:
+def spawn_server(
+    binary: str, env: dict[str, str], log_file: Path, mem_threshold: str | None
+) -> subprocess.Popen[bytes]:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_handle = log_file.open("ab")
 
@@ -71,7 +77,10 @@ def spawn_server(binary: str, env: dict[str, str], log_file: Path) -> subprocess
     else:
         kwargs["start_new_session"] = True
 
-    return subprocess.Popen([binary, "server"], **kwargs)
+    command = [binary, "server"]
+    if mem_threshold:
+        command.extend(["--mem-threshold", mem_threshold])
+    return subprocess.Popen(command, **kwargs)
 
 
 def wait_until_ready(binary: str, env: dict[str, str], timeout: float) -> bool:
@@ -96,7 +105,7 @@ def main() -> int:
         return 0
 
     log_file = Path(args.log_file) if args.log_file else default_log_file()
-    proc = spawn_server(args.binary, env, log_file)
+    proc = spawn_server(args.binary, env, log_file, args.mem_threshold)
 
     if not wait_until_ready(args.binary, env, args.timeout):
         print(f"failed to start nodemutex server; see {log_file}", file=sys.stderr)

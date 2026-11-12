@@ -823,11 +823,13 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
             drop(s);
             let _ = (&stream).write_all(status.as_bytes());
         }
-        "LOCK" => {
+        "LOCK" | "TRYLOCK" => {
+            let try_lock = verb == "TRYLOCK";
             let resource = match rest.filter(|r| !r.is_empty()) {
                 Some(r) => r.to_string(),
                 None => {
-                    let _ = (&stream).write_all(b"ERR LOCK requires resource name\n");
+                    let _ = (&stream)
+                        .write_all(format!("ERR {verb} requires resource name\n").as_bytes());
                     return;
                 }
             };
@@ -1016,6 +1018,41 @@ fn handle_client(stream: ServerStream, state: Arc<Mutex<ServerState>>) {
             let id;
             {
                 let mut s = state.lock().unwrap();
+                let default_threshold = s.mem_threshold;
+                let mut warned_unknown = s.warned_unknown_memory;
+                // Admission is atomic with the holder/queue state. A try
+                // request never joins or jumps ahead of an existing queue,
+                // and it does not wait for the memory threshold.
+                let busy = {
+                    let res = s
+                        .resources
+                        .entry(resource.clone())
+                        .or_insert_with(Resource::new);
+                    if try_lock {
+                        let lock_blocked =
+                            !res.waiters.is_empty() || res.try_match(&kind).is_none();
+                        let memory_blocked = if nomem {
+                            false
+                        } else {
+                            let threshold = mem_threshold.unwrap_or(default_threshold);
+                            let mut gate = MemGate { warned_unknown };
+                            let blocked = memory_hold_tenths(&mut gate, threshold).is_some();
+                            warned_unknown = gate.warned_unknown;
+                            blocked
+                        };
+                        lock_blocked || memory_blocked
+                    } else {
+                        false
+                    }
+                };
+                s.warned_unknown_memory = warned_unknown;
+                if busy {
+                    drop(s);
+                    let _ = (&stream).write_all(b"BUSY\n");
+                    let _ = (&stream).flush();
+                    return;
+                }
+
                 id = s.alloc_id();
                 let res = s
                     .resources
@@ -1087,6 +1124,7 @@ fn run_client(
     freq_requests: &[FreqRequest],
     gpu_freq_requests: &[GpuFreqRequest],
     mem: JobMem,
+    try_lock: bool,
     cmd: &[String],
 ) -> io::Result<ExitCode> {
     if let Err(msg) = validate_name(resource, "resource") {
@@ -1162,7 +1200,8 @@ fn run_client(
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
-    write!(stream, "LOCK {resource}\n{label}\n{}\n", slots.len())?;
+    let verb = if try_lock { "TRYLOCK" } else { "LOCK" };
+    write!(stream, "{verb} {resource}\n{label}\n{}\n", slots.len())?;
     for s in slots {
         write!(stream, "{s}\n")?;
     }
@@ -1185,7 +1224,9 @@ fn run_client(
     stream.flush()?;
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    if slots.is_empty() {
+    if try_lock {
+        eprintln!("nodemutex: trying resource '{resource}'...");
+    } else if slots.is_empty() {
         eprintln!("nodemutex: waiting for exclusive lock on '{resource}'...");
     } else {
         eprintln!(
@@ -1219,6 +1260,11 @@ fn run_client(
             break;
         } else if let Some(detail) = response.strip_prefix("WAIT ") {
             eprintln!("nodemutex: {detail}");
+        } else if response == "BUSY" && try_lock {
+            eprintln!(
+                "nodemutex: resource '{resource}' is busy, queued, or above the memory threshold"
+            );
+            return Ok(ExitCode::from(75));
         } else if let Some(detail) = response.strip_prefix("ERR ") {
             eprintln!("nodemutex: {detail}");
             return Ok(ExitCode::FAILURE);
@@ -1301,6 +1347,9 @@ Usage:
             [--sysfs-freq BDF,TILE,GT,MIN,MAX]...   sysfs freq lock while held
             [--mem-threshold PCT]                   per-job memory percent
             [--nomem]                               start even if memory is high
+            [--try-lock]                            fail with exit 75 if busy,
+                                                    queued, or over the memory
+                                                    threshold
             [--] CMD [ARGS...]                      and export it as VAR=slot
                                                     (default {DEFAULT_SLOT_ENV});
                                                     without --slot the resource
@@ -1391,6 +1440,7 @@ struct ClientFlags {
     gpu_freq_requests: Vec<GpuFreqRequest>,
     nomem: bool,
     mem_threshold: Option<u8>,
+    try_lock: bool,
 }
 
 /// Pull `-r/--resource`, `--slot` (comma-separated, repeatable), `-e/--env`
@@ -1405,6 +1455,7 @@ fn extract_client_flags(args: &[String]) -> Result<(ClientFlags, Vec<String>), S
         gpu_freq_requests: Vec::new(),
         nomem: false,
         mem_threshold: None,
+        try_lock: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1412,6 +1463,11 @@ fn extract_client_flags(args: &[String]) -> Result<(ClientFlags, Vec<String>), S
         if a == "--" {
             out.extend_from_slice(&args[i..]);
             break;
+        }
+        if a == "--try-lock" {
+            flags.try_lock = true;
+            i += 1;
+            continue;
         }
         if a == "-r" || a == "--resource" {
             let next = args
@@ -1641,6 +1697,7 @@ fn main() -> ExitCode {
                     nomem: flags.nomem,
                     threshold: flags.mem_threshold,
                 },
+                flags.try_lock,
                 cmd,
             ) {
                 Ok(code) => return code,
@@ -1700,6 +1757,7 @@ mod tests {
         ]))
         .unwrap();
         assert!(flags.nomem);
+        assert!(!flags.try_lock);
         assert_eq!(flags.mem_threshold, Some(50));
         assert_eq!(flags.slots, args(&["cuda:0"]));
         assert_eq!(

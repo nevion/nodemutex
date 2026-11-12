@@ -16,6 +16,12 @@ nodemutex -- ./benchmark --size 4096
 # Key the queue by resource name — distinct names don't block each other:
 nodemutex -r db-migrations -- alembic upgrade head
 
+# Acquire immediately, or exit 75 without queueing or running the command:
+nodemutex --try-lock -r archerd -- ./run-game
+# A try request also refuses when the resource has queued waiters, and while
+# memory use is above the threshold unless that job passed --nomem.
+# Other errors remain distinct from the busy result.
+
 # Reserve one slot from a candidate pool — server picks the first one that's
 # free, otherwise queues until one frees. Chosen slot is exported to the child
 # command as $NODEMUTEX_SLOT plus any -e VAR you ask for:
